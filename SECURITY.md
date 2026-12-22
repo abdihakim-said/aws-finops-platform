@@ -8,6 +8,8 @@
 - **Applying is off by default.** The apply function returns `disabled` unless `enable_apply = true` in Terraform.
 - **`finops:keep=true` is enforced twice:** in code, and by an explicit IAM `Deny` on the apply role.
 - **The apply role can do three things:** `ec2:ModifyVolume`, `ec2:DeleteSnapshot`, `ec2:ReleaseAddress`. It cannot delete volumes, instances, databases or load balancers; those findings are report-only.
+- **Azure and Google Cloud follow the same gate.** Actionable Azure findings are unattached public IPs and orphaned snapshots. Actionable GCP findings are unused static external IPs and orphaned snapshots. Keep markers are `finops:keep` on Azure and `finops-keep` on GCP. Disks, load balancers and AI or GPU capacity stay report-only.
+- **`finops explain` is advisory.** A model or the offline heuristic can summarise a plan and flag risks. It cannot approve a plan, apply a change, or skip the digest check or the live re-check.
 - **Plans contain account and resource IDs.** They are stored in a private, versioned, encrypted bucket that denies non-TLS access, and expire after 180 days.
 
 ## Reporting

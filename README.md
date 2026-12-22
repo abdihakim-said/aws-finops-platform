@@ -1,12 +1,14 @@
-# AWS FinOps: find the waste, fix it only after approval
+# FinOps: find the waste, fix it only after approval
 
 [![ci](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml)
 
-An open-source tool that finds common AWS waste and turns it into a **plan**, like `terraform plan` for cost clean-up. Nothing changes until a named person approves that exact plan. At that point every action is re-checked against the live resource, so anything that changed since the scan is skipped.
+Cloud bills can spiral fast. Idle disks, forgotten public IPs and unused AI endpoints keep charging every month. And plenty of companies stay stuck on-prem, or stall a hybrid migration, because they don't trust their cloud spend controls. They've heard the stories of runaway bills, so they hold back.
+
+`aws-finops-platform` v3 is a safe, human-approved cost guardrail for AWS, Azure and Google Cloud. It finds common waste and turns it into a **plan**, like `terraform plan` for cost clean-up. It's read-only by default. Nothing changes until a named person approves that exact plan. At that point every action is re-checked against the live resource, so anything that changed since the scan is skipped. Teams can cut live waste, or move off on-prem, without bill shock.
 
 Finding waste is easy. **Removing it safely is the hard part**: an automated clean-up that deletes the wrong snapshot or slows down a production disk costs more than the bill it saved. This tool is built around that problem.
 
-[How it works](#how-it-works) · [Problems & Solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-an-aws-account) · [Deploy with Terraform](#deploy-it-terraform) · [Roadmap](#roadmap)
+[How it works](#how-it-works) · [Problems & Solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-a-cloud-account) · [Explain a plan](#explain-a-plan) · [Deploy with Terraform](#deploy-it-terraform) · [Multi-cloud engine](#multi-cloud-engine) · [Azure clean-up](#azure-safe-clean-up) · [Google Cloud clean-up](#gcp-safe-clean-up) · [AI reviewer](#ai-plan-reviewer-idle-aigpu-endpoints) · [All diagrams](#animated-diagrams)
 
 ![Demo: scan, preview, the world changes, apply skips what changed](docs/demo.gif)
 
@@ -14,7 +16,7 @@ Finding waste is easy. **Removing it safely is the hard part**: an automated cle
 
 **The problem:** a scheduled script that deletes or resizes on its own can remove a snapshot that now backs an AMI, or convert a production disk without matching its gp2 baseline. The account also changes between the scan and the moment someone acts.
 
-**The solution:** scan writes a plan and a SHA-256 digest. A named person approves that exact plan. Apply checks the digest, refuses anything tagged `finops:keep=true` in code and with an explicit IAM `Deny`, re-checks each resource against live AWS, and skips anything that changed since the scan. Plans expire after 7 days.
+**The solution:** scan writes a plan and a SHA-256 digest. A named person approves that exact plan. Apply checks the digest, refuses anything tagged `finops:keep=true` in code and with an explicit IAM `Deny`, re-checks each resource against the live cloud, and skips anything that changed since the scan. Plans expire after 7 days. Optional `finops explain` can summarise a plan; it never approves or applies.
 
 ![Plan digest, human approval gate, explicit IAM Deny on finops:keep, and live re-check at apply](docs/diagrams/09-approval-gate-live-recheck.gif)
 
@@ -32,7 +34,11 @@ flowchart LR
   APPLY --> RES[(S3: results/)]
 ```
 
+The AWS Lambda path above is unchanged from v2. Azure and Google Cloud use the same plan, digest, approval and live re-check from the CLI.
+
 ## What it checks
+
+### AWS
 
 | Check | Result | Notes |
 |---|---|---|
@@ -44,16 +50,57 @@ flowchart LR
 | [Idle RDS instances](#idle-rds-instances) | Report only | Zero `DatabaseConnections` over 14 days. Missing metrics are treated as *unknown*, not idle. |
 | [EC2 rightsizing](#ec2-rightsizing) | Report only | From **AWS Compute Optimizer**, not a home-grown CPU rule. Resizing needs a maintenance window. |
 | [S3 stale multipart uploads](#s3-stale-multipart-uploads) | Report only | Billed but invisible in the console. The fix is an `AbortIncompleteMultipartUpload` lifecycle rule. |
+| [Idle SageMaker endpoints](#idle-sagemaker-endpoints) | Report only | Zero `Invocations` over 14 days. Missing metrics are treated as *unknown*, not idle. |
 
-Only the three safe, reversible-in-spirit actions can be applied. Everything that loses data or affects availability is reported for a human to decide.
+Only the three safe, reversible-in-spirit AWS actions can be applied. Everything that loses data or affects availability is reported for a human to decide.
+
+### Azure
+
+| Check | Result | Notes |
+|---|---|---|
+| Unattached public IPs | Action: release | Not associated with anything, and not tagged `finops:keep`. Apply re-checks the live address. |
+| Orphaned disk snapshots | Action: delete | Older than 30 days, source disk gone, and not backing an image. |
+| Unattached managed disks | Report only | Older than 7 days. Snapshot first, then delete. |
+| Idle load balancers | Report only | No traffic over 14 days. Missing metrics are treated as unknown. |
+| Idle Azure ML compute / GPU VMs | Report only | Zero utilisation over 14 days. Missing metrics are treated as unknown. |
+
+### Google Cloud
+
+| Check | Result | Notes |
+|---|---|---|
+| Unused static external IPs | Action: release | Not in use, and not labelled `finops-keep`. Apply re-checks the live address. |
+| Orphaned disk snapshots | Action: delete | Older than 30 days, source disk gone, and not backing an image. |
+| Unattached persistent disks | Report only | Older than 7 days. Snapshot first, then delete. |
+| Idle Cloud Load Balancers | Report only | No traffic over 14 days. Missing metrics are treated as unknown. |
+| Idle Vertex AI endpoints / GPU instances | Report only | No requests or GPU utilisation over 14 days. Missing metrics are treated as unknown. |
+
+Azure and Google Cloud savings are omitted unless a list price can be stated honestly. Snapshot deletes stay actionable only after the live re-check.
 
 ## Problems, Solutions and Architecture
+
+### Animated diagrams
+
+| # | Diagram | Shown in |
+|---|---|---|
+| 01 | Orphaned EBS snapshots | [Orphaned EBS snapshots](#orphaned-ebs-snapshots) |
+| 02 | EBS gp2 to gp3 | [EBS gp2 to gp3](#ebs-gp2-to-gp3) |
+| 03 | Unattached Elastic IPs | [Unattached Elastic IPs](#unattached-elastic-ips) |
+| 04 | Unattached EBS volumes | [Unattached EBS volumes](#unattached-ebs-volumes) |
+| 05 | Idle load balancers | [Idle load balancers](#idle-load-balancers) |
+| 06 | Idle RDS instances | [Idle RDS instances](#idle-rds-instances) |
+| 07 | EC2 rightsizing | [EC2 rightsizing](#ec2-rightsizing) |
+| 08 | S3 stale multipart uploads | [S3 stale multipart uploads](#s3-stale-multipart-uploads) |
+| 09 | Plan digest, approval gate and live re-check | [How it works](#how-it-works) |
+| 10 | Multi-cloud engine | [Multi-cloud engine](#multi-cloud-engine) |
+| 11 | Azure safe clean-up | [Azure safe clean-up](#azure-safe-clean-up) |
+| 12 | Google Cloud safe clean-up | [Google Cloud safe clean-up](#gcp-safe-clean-up) |
+| 13 | AI plan reviewer and idle AI/GPU endpoints | [AI plan reviewer and idle AI/GPU endpoints](#ai-plan-reviewer-idle-aigpu-endpoints) |
 
 Each check below follows the same pattern: the billing trap, what the tool does, the safety guardrail, then the animated walkthrough.
 
 ### Actionable fixes (applied only after approval)
 
-These three can be applied after a named person approves the plan. Apply re-checks each resource first. Anything tagged `finops:keep` is left alone.
+These three AWS actions can be applied after a named person approves the plan. Apply re-checks each resource first. Anything tagged `finops:keep` is left alone. Azure and Google Cloud use the same gate for their own safe actions.
 
 <details open>
 <summary><strong>01. Orphaned EBS snapshots</strong> (action: delete)</summary>
@@ -179,16 +226,96 @@ These findings go into the plan for a person to decide. The apply role cannot de
 
 </details>
 
-## Try it without an AWS account
+<details>
+<summary><strong>09. Idle SageMaker endpoints</strong> (report only, 14-day window)</summary>
+
+<a id="idle-sagemaker-endpoints"></a>
+
+**The problem:** a SageMaker endpoint that receives no invocations still bills for the instances behind it. Deleting it breaks whoever still calls the model.
+
+**The solution:** the scan reports `InService` endpoints older than the idle window with zero `Invocations` over 14 days. Missing metrics are treated as unknown, not idle.
+
+**Safety guardrail:** this finding is report-only. The apply role cannot delete endpoints.
+
+</details>
+
+### v3: multi-cloud and AI review
+
+The same pattern, applied to Azure, Google Cloud and the optional plan review.
+
+<details open>
+<summary><strong>10. Multi-cloud engine</strong> (AWS, Azure and Google Cloud)</summary>
+
+<a id="multi-cloud-engine"></a>
+
+**The problem:** a team on more than one cloud often ends up with a different clean-up script per provider. Each one has its own rules about what gets deleted, and some act without anyone signing off.
+
+**The solution:** every provider writes the same kind of plan: a JSON file with a SHA-256 digest. A named person approves that exact plan, and apply re-checks each resource against the live cloud before it acts.
+
+**Safety guardrail:** a scan only reads. Apply refuses a plan whose digest doesn't match what was approved. Resources tagged `finops:keep` (labelled `finops-keep` on Google Cloud) are left alone, and anything that changed since the scan is skipped.
+
+![Multi-cloud engine: read-only scans on AWS, Azure and Google Cloud write one plan with a SHA-256 digest, a named person approves it, and apply re-checks live resources first](docs/diagrams/10-multicloud-engine.gif)
+
+</details>
+
+<details open>
+<summary><strong>11. Azure safe clean-up</strong> (public IPs and snapshots after approval, disks report only)</summary>
+
+<a id="azure-safe-clean-up"></a>
+
+**The problem:** unattached managed disks, unattached public IPs and orphaned disk snapshots keep billing after the workload is gone. Deleting a disk loses its data, and deleting the wrong snapshot can remove an image's restore point.
+
+**The solution:** a read-only scan writes a plan. It proposes releasing unattached public IPs and deleting orphaned snapshots older than 30 days whose source disk is gone. Unattached managed disks older than 7 days are reported, with the advice to snapshot first, then delete.
+
+**Safety guardrail:** apply checks the digest, then re-checks each live resource and skips anything that changed or is tagged `finops:keep`. Disks, idle load balancers and idle Azure ML compute are report-only.
+
+![Azure safe clean-up: unattached managed disks, unattached public IPs and orphaned disk snapshots go through a read-only scan, a plan with a digest, human approval, and a live re-check before apply](docs/diagrams/11-azure-safe-cleanup.gif)
+
+</details>
+
+<details open>
+<summary><strong>12. Google Cloud safe clean-up</strong> (static IPs and snapshots after approval, disks report only)</summary>
+
+<a id="gcp-safe-clean-up"></a>
+
+**The problem:** unused static external IPs, unattached persistent disks and orphaned disk snapshots keep billing quietly. Releasing or deleting the wrong one can break something that still needs it.
+
+**The solution:** a read-only scan through the Google Cloud APIs writes a plan. It proposes releasing unused static external IPs and deleting orphaned snapshots older than 30 days whose source disk is gone. Unattached persistent disks older than 7 days are reported, with the advice to snapshot first, then delete.
+
+**Safety guardrail:** apply checks the digest, then re-checks each live resource and skips anything that changed or is labelled `finops-keep`. Disks, idle load balancers and idle Vertex AI endpoints are report-only.
+
+![Google Cloud safe clean-up: unattached persistent disks, unused static external IPs and orphaned disk snapshots go through a read-only scan, a plan with a digest, human approval, and a live re-check before apply](docs/diagrams/12-gcp-safe-cleanup.gif)
+
+</details>
+
+<details open>
+<summary><strong>13. AI plan reviewer and idle AI/GPU endpoints</strong> (advisory and report only)</summary>
+
+<a id="ai-plan-reviewer-idle-aigpu-endpoints"></a>
+
+**The problem:** idle SageMaker, Azure ML and Vertex AI endpoints, and idle GPU machines, keep billing while nobody uses them. And a long plan is hard to review, so an approver can miss the risky items.
+
+**The solution:** the scan reports idle AI endpoints and GPU machines over the 14-day window, and treats missing metrics as unknown, not idle. Optional `finops explain` reads the plan, checks its digest, and writes a plain-English summary, risk flags and a priority-ranked action list. It works offline, or with any OpenAI-compatible endpoint or a local Ollama model.
+
+**Safety guardrail:** idle AI and GPU findings are report-only. The review is advisory only. It has no write access, never approves a plan and never applies a change. A named person still approves the exact digest, and apply still re-checks live resources.
+
+![AI plan reviewer and idle AI/GPU waste: idle SageMaker, Azure ML and Vertex AI endpoints go into the plan, optional read-only finops explain writes a plain-English risk summary, and a named person approves, with no AI write access](docs/diagrams/13-ai-plan-reviewer-gpu-waste.gif)
+
+</details>
+
+## Try it without a cloud account
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-python examples/demo.py      # mocked AWS account (moto)
-pytest -q                    # 33 tests
+python examples/demo.py              # AWS (moto) + Azure and GCP in-memory accounts
+finops demo --cloud all              # same walkthrough from the CLI
+pytest -q                            # 72 tests
 ```
 
-Output of the demo, abridged:
+The demo scans each cloud, previews the plan, changes the world under the plan's feet, shows apply skipping what changed, then runs `finops explain --offline`. No cloud credentials and no API keys.
+
+Output of the AWS half, abridged:
 
 ```
 Can be applied after approval: 4
@@ -210,6 +337,17 @@ APPLY as 'Jane Doe'
   applied      delete_snapshot:us-east-1:snap-c646…
 ```
 
+## Explain a plan
+
+```bash
+finops explain plan.json --offline                         # no API key
+finops explain plan.json --digest <digest> --offline       # refuse a tampered plan
+OPENAI_API_KEY=... finops explain plan.json                # any OpenAI-compatible endpoint
+finops explain plan.json --provider ollama                 # local Ollama at http://localhost:11434
+```
+
+The review verifies the plan digest, then writes a plain-English summary, risk flags (month-end batch databases, shared load balancers, large disk changes, large snapshot deletes) and a priority-ranked action list. **The review is advisory only.** It never approves a plan, never applies a change, and never replaces the named human approval or the live re-check.
+
 ## Run it against your account (read-only)
 
 ```bash
@@ -219,7 +357,16 @@ finops --profile ops apply plan.json --approved-by "Jane Doe" --preview  # re-ch
 finops --profile ops apply plan.json --approved-by "Jane Doe"            # asks you to type the plan digest
 ```
 
-`scan` needs only read permissions (the `ReadOnlyAccess` managed policy is enough). `apply --only <action-id>` applies a subset.
+`scan` needs only read permissions (the `ReadOnlyAccess` managed policy is enough). `apply --only <action-id>` applies a subset. `finops scan` without `--cloud` stays on AWS, so existing scripts keep working.
+
+Azure and Google Cloud need their optional extras:
+
+```bash
+pip install '.[azure]'    # then: finops scan --cloud azure --region eastus
+pip install '.[gcp]'      # then: finops scan --cloud gcp --region europe-west2
+```
+
+If the SDK is missing, the CLI prints the install hint and exits.
 
 ## Deploy it (Terraform)
 
@@ -256,34 +403,33 @@ aws lambda invoke --function-name finops-apply --cli-binary-format raw-in-base64
 - **Plan, approve, apply instead of a cron that deletes things.** The approver sees exactly what will change. The digest proves the plan they approved is the one that runs, and the 7-day expiry stops stale plans being applied.
 - **Re-check at apply time.** The world moves between Monday's scan and Wednesday's approval. An action is skipped when its resource no longer matches the reason it was proposed, *or when the check can't be completed*, for example on throttling. It is never treated as "probably fine".
 - **Report-only is a feature.** Deleting volumes, stopping databases and removing load balancers needs context the tool doesn't have, so it says what it found and why, and leaves the call to a person.
-- **Honest numbers.** Savings use us-east-1 list prices and say so. A snapshot's saving is shown as an upper bound and excluded from totals, because the billed size of an incremental snapshot isn't exposed. Rightsizing comes from Compute Optimizer rather than a guess.
+- **Honest numbers.** AWS savings use us-east-1 list prices and say so. A snapshot's saving is shown as an upper bound and excluded from totals, because the billed size of an incremental snapshot isn't exposed. Rightsizing comes from Compute Optimizer rather than a guess. Azure and Google Cloud omit a saving when a list price cannot be stated honestly.
+- **AI never sits on the approval path.** `finops explain` can brief a reviewer. The digest, the named approver and the live re-check still decide what runs.
 
 ## Limitations
 
-- Prices are us-east-1 list prices. Other regions and discounts (Savings Plans, EDP) differ; pass your own `Prices`.
-- One account per deployment. For an organisation, run it per account, or extend `scan()` to assume a role in each member account.
+- AWS prices are us-east-1 list prices. Other regions and discounts (Savings Plans, EDP) differ; pass your own `Prices`.
+- One account per AWS deployment. For an organisation, run it per account, or extend `scan()` to assume a role in each member account.
 - Compute Optimizer must be opted in for rightsizing findings; otherwise the plan notes that the check was skipped.
 - Idle checks use a fixed window (14 days by default). Month-end batch systems may look idle mid-month, which is one reason those findings are report-only.
+- Live Azure and Google Cloud scans need the optional extras and the usual cloud credentials. The test suite and `finops demo` do not.
 
 ## Layout
 
 ```
-finops/          checks.py (read-only checks) · scan.py · apply.py · model.py · prices.py · handlers.py · cli.py
-tests/           moto-backed tests: checks, apply safety, Lambda handlers, CLI
-terraform/       modules/finops (the deployment) · examples/basic
-examples/demo.py offline walkthrough
-docs/diagrams/   animated walkthroughs of the safety model and each check
+finops/            checks.py · scan.py · apply.py · model.py · prices.py · handlers.py · cli.py · ai.py · demo.py
+finops/providers/  base.py · aws.py · azure.py · gcp.py
+tests/             moto-backed AWS tests, plus Azure, GCP, explain and demo coverage
+terraform/         modules/finops (the AWS deployment) · examples/basic
+examples/demo.py   offline multi-cloud walkthrough
+docs/diagrams/     animated walkthroughs of the safety model, each AWS check and the v3 multi-cloud features
 ```
 
-## Roadmap
-
-These items are planned for v3. They are not shipped in v2.
-
-- **Multi-cloud providers (Azure and Google Cloud):** extend the same plan, digest, approve, live re-check, apply safety engine to Azure and GCP waste checks.
-- **Optional AI plan reviewer (`finops explain`):** a bring-your-own API key or local Ollama summary that explains plans in plain English and flags hidden risks, such as month-end batch databases or shared load balancers, without bypassing deterministic approvals.
-- **AI and GPU waste checks:** detect idle SageMaker, Azure ML, and Vertex AI endpoints and underused GPU compute.
+See [CONTRIBUTING.md](CONTRIBUTING.md) to add a check or a provider without weakening the approval gate.
 
 ## History
+
+v3 (December 2026) adds Azure and Google Cloud providers, idle SageMaker / Azure ML / Vertex AI checks, and optional `finops explain`. The AWS CLI, Lambda handlers, Terraform module and the original 33 moto tests stay compatible.
 
 v2 (September 2026) is a rewrite. v1 was a set of 12 scheduled Lambdas. A review found several stubs, hardcoded prices, and an S3 function that rewrote bucket lifecycle policies without a dry run. v2 keeps the idea and replaces the implementation with the plan and approval model above.
 

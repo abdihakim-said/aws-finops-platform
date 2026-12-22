@@ -32,11 +32,14 @@ def scan(session, regions: list[str], cfg: Config = DEFAULT_CONFIG, prices: Pric
 
 
 def render(plan: Plan) -> str:
-    lines = [
-        f"Plan {plan.plan_id} (digest {plan.digest()}) for account {plan.account_id}, "
-        f"regions {', '.join(plan.regions)}; expires {plan.expires_at[:16]}Z",
-        "",
-    ]
+    cloud = getattr(plan, "cloud", "aws") or "aws"
+    if cloud == "aws":
+        header = (f"Plan {plan.plan_id} (digest {plan.digest()}) for account {plan.account_id}, "
+                  f"regions {', '.join(plan.regions)}; expires {plan.expires_at[:16]}Z")
+    else:
+        header = (f"Plan {plan.plan_id} (digest {plan.digest()}) for {cloud} account {plan.account_id}, "
+                  f"regions {', '.join(plan.regions)}; expires {plan.expires_at[:16]}Z")
+    lines = [header, ""]
     actionable = [f for f in plan.findings if f.action]
     report = [f for f in plan.findings if not f.action]
     for title, rows in (("Can be applied after approval", actionable), ("Report only (needs a human)", report)):
@@ -46,9 +49,13 @@ def render(plan: Plan) -> str:
             lines.append(f"  {saving}  {f.check:<20} {f.region:<11} {f.resource_id}")
             lines.append(f"  {'':14}  {f.summary}")
         lines.append("")
-    lines.append(f"Estimated saving: ${plan.total_saving(actionable_only=True):,.2f}/month from approvable "
-                 f"actions, ${plan.total_saving():,.2f}/month including report-only findings "
-                 "(us-east-1 list prices).")
+    price_note = " (us-east-1 list prices)" if cloud == "aws" else ""
+    if cloud != "aws" and plan.total_saving() == 0:
+        lines.append("Savings are omitted where a list price cannot be stated honestly.")
+    else:
+        lines.append(f"Estimated saving: ${plan.total_saving(actionable_only=True):,.2f}/month from approvable "
+                     f"actions, ${plan.total_saving():,.2f}/month including report-only findings"
+                     f"{price_note}.")
     for note in plan.notes:
         lines.append(f"Note: {note}")
     return "\n".join(lines)

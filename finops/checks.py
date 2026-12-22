@@ -150,11 +150,12 @@ def unattached_volumes(session, region: str, cfg: Config, prices: Prices) -> lis
     return findings
 
 
-def _metric_sum(cw, namespace: str, metric: str, dimension: dict, days: int, stat: str = "Sum"):
+def _metric_sum(cw, namespace: str, metric: str, dimension: dict, days: int, stat: str = "Sum",
+                dimensions: list[dict] | None = None):
     # Round up to the hour so the current partial day is included.
     end = (now() + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
     points = cw.get_metric_statistics(
-        Namespace=namespace, MetricName=metric, Dimensions=[dimension],
+        Namespace=namespace, MetricName=metric, Dimensions=dimensions or [dimension],
         StartTime=end - timedelta(days=days), EndTime=end, Period=86400, Statistics=[stat],
     )["Datapoints"]
     return [p[stat] for p in points]
@@ -266,6 +267,59 @@ def s3_stale_multipart_uploads(session, region: str, cfg: Config, prices: Prices
     return findings
 
 
+def idle_sagemaker_endpoints(session, region: str, cfg: Config, prices: Prices) -> list[Finding]:
+    """Report-only: SageMaker endpoints with zero Invocations over the idle window.
+
+    Missing metrics are treated as unknown, not idle, the same rule as RDS.
+    Deleting an endpoint is left to a person.
+    """
+    try:
+        sm = session.client("sagemaker", region_name=region)
+        cw = session.client("cloudwatch", region_name=region)
+        endpoints = list(_paginate(sm, "list_endpoints", "Endpoints"))
+    except (ClientError, NotImplementedError, AttributeError):
+        return []
+    cutoff = now() - timedelta(days=cfg.min_age)
+    findings = []
+    for ep in endpoints:
+        name = ep["EndpointName"]
+        try:
+            detail = sm.describe_endpoint(EndpointName=name)
+        except ClientError:
+            continue
+        created = detail.get("CreationTime") or ep.get("CreationTime")
+        if detail.get("EndpointStatus") != "InService" or (created and created > cutoff):
+            continue
+        variants = detail.get("ProductionVariants") or []
+        if not variants:
+            continue
+        values = []
+        unknown = False
+        for variant in variants:
+            variant_name = variant.get("VariantName")
+            if not variant_name:
+                unknown = True
+                break
+            # Invocations is published with EndpointName and VariantName together.
+            points = _metric_sum(
+                cw, "AWS/SageMaker", "Invocations", {}, cfg.idle_window_days,
+                dimensions=[{"Name": "EndpointName", "Value": name},
+                            {"Name": "VariantName", "Value": variant_name}],
+            )
+            if not points:
+                unknown = True
+                break
+            values.extend(points)
+        if not unknown and values and sum(values) == 0:
+            findings.append(Finding(
+                check="idle_sagemaker_endpoint", region=region, resource_id=name,
+                summary=(f"SageMaker endpoint with zero Invocations in {cfg.idle_window_days} days. "
+                         "Confirm with the owner before deleting it"),
+            ))
+    return findings
+
+
 ACTIONABLE_CHECKS = (gp2_volumes, orphaned_snapshots, unattached_eips)
-REPORT_CHECKS = (unattached_volumes, idle_load_balancers, idle_rds, ec2_rightsizing, s3_stale_multipart_uploads)
+REPORT_CHECKS = (unattached_volumes, idle_load_balancers, idle_rds, ec2_rightsizing,
+                 s3_stale_multipart_uploads, idle_sagemaker_endpoints)
 ALL_CHECKS = ACTIONABLE_CHECKS + REPORT_CHECKS

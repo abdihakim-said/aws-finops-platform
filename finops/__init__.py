@@ -1,4 +1,4 @@
-"""Find AWS waste, and fix it only after a person approves the plan."""
+"""Find cloud waste, and fix it only after a person approves the plan."""
 
 from .apply import ApplyReport, PlanRejected, apply_plan
 from .checks import ALL_CHECKS, Config
