@@ -2,11 +2,13 @@
 
 [![ci](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml)
 
-An open-source tool that finds common waste on AWS, Azure and Google Cloud and turns it into a **plan**, like `terraform plan` for cost clean-up. Nothing changes until a named person approves that exact plan. At that point every action is re-checked against the live resource, so anything that changed since the scan is skipped.
+Cloud bills can spiral fast. Idle disks, forgotten public IPs and unused AI endpoints keep charging every month. And plenty of companies stay stuck on-prem, or stall a hybrid migration, because they don't trust their cloud spend controls. They've heard the stories of runaway bills, so they hold back.
+
+`aws-finops-platform` v3 is a safe, human-approved cost guardrail for AWS, Azure and Google Cloud. It finds common waste and turns it into a **plan**, like `terraform plan` for cost clean-up. It's read-only by default. Nothing changes until a named person approves that exact plan. At that point every action is re-checked against the live resource, so anything that changed since the scan is skipped. Teams can cut live waste, or move off on-prem, without bill shock.
 
 Finding waste is easy. **Removing it safely is the hard part**: an automated clean-up that deletes the wrong snapshot or slows down a production disk costs more than the bill it saved. This tool is built around that problem.
 
-[How it works](#how-it-works) · [Problems & Solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-a-cloud-account) · [Explain a plan](#explain-a-plan) · [Deploy with Terraform](#deploy-it-terraform)
+[How it works](#how-it-works) · [Problems & Solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-a-cloud-account) · [Explain a plan](#explain-a-plan) · [Deploy with Terraform](#deploy-it-terraform) · [Multi-cloud engine](#multi-cloud-engine) · [Azure clean-up](#azure-safe-clean-up) · [Google Cloud clean-up](#gcp-safe-clean-up) · [AI reviewer](#ai-plan-reviewer-idle-aigpu-endpoints) · [All diagrams](#animated-diagrams)
 
 ![Demo: scan, preview, the world changes, apply skips what changed](docs/demo.gif)
 
@@ -75,6 +77,24 @@ Only the three safe, reversible-in-spirit AWS actions can be applied. Everything
 Azure and Google Cloud savings are omitted unless a list price can be stated honestly. Snapshot deletes stay actionable only after the live re-check.
 
 ## Problems, Solutions and Architecture
+
+### Animated diagrams
+
+| # | Diagram | Shown in |
+|---|---|---|
+| 01 | Orphaned EBS snapshots | [Orphaned EBS snapshots](#orphaned-ebs-snapshots) |
+| 02 | EBS gp2 to gp3 | [EBS gp2 to gp3](#ebs-gp2-to-gp3) |
+| 03 | Unattached Elastic IPs | [Unattached Elastic IPs](#unattached-elastic-ips) |
+| 04 | Unattached EBS volumes | [Unattached EBS volumes](#unattached-ebs-volumes) |
+| 05 | Idle load balancers | [Idle load balancers](#idle-load-balancers) |
+| 06 | Idle RDS instances | [Idle RDS instances](#idle-rds-instances) |
+| 07 | EC2 rightsizing | [EC2 rightsizing](#ec2-rightsizing) |
+| 08 | S3 stale multipart uploads | [S3 stale multipart uploads](#s3-stale-multipart-uploads) |
+| 09 | Plan digest, approval gate and live re-check | [How it works](#how-it-works) |
+| 10 | Multi-cloud engine | [Multi-cloud engine](#multi-cloud-engine) |
+| 11 | Azure safe clean-up | [Azure safe clean-up](#azure-safe-clean-up) |
+| 12 | Google Cloud safe clean-up | [Google Cloud safe clean-up](#gcp-safe-clean-up) |
+| 13 | AI plan reviewer and idle AI/GPU endpoints | [AI plan reviewer and idle AI/GPU endpoints](#ai-plan-reviewer-idle-aigpu-endpoints) |
 
 Each check below follows the same pattern: the billing trap, what the tool does, the safety guardrail, then the animated walkthrough.
 
@@ -219,6 +239,70 @@ These findings go into the plan for a person to decide. The apply role cannot de
 
 </details>
 
+### v3: multi-cloud and AI review
+
+The same pattern, applied to Azure, Google Cloud and the optional plan review.
+
+<details open>
+<summary><strong>10. Multi-cloud engine</strong> (AWS, Azure and Google Cloud)</summary>
+
+<a id="multi-cloud-engine"></a>
+
+**The problem:** a team on more than one cloud often ends up with a different clean-up script per provider. Each one has its own rules about what gets deleted, and some act without anyone signing off.
+
+**The solution:** every provider writes the same kind of plan: a JSON file with a SHA-256 digest. A named person approves that exact plan, and apply re-checks each resource against the live cloud before it acts.
+
+**Safety guardrail:** a scan only reads. Apply refuses a plan whose digest doesn't match what was approved. Resources tagged `finops:keep` (labelled `finops-keep` on Google Cloud) are left alone, and anything that changed since the scan is skipped.
+
+![Multi-cloud engine: read-only scans on AWS, Azure and Google Cloud write one plan with a SHA-256 digest, a named person approves it, and apply re-checks live resources first](docs/diagrams/10-multicloud-engine.gif)
+
+</details>
+
+<details open>
+<summary><strong>11. Azure safe clean-up</strong> (public IPs and snapshots after approval, disks report only)</summary>
+
+<a id="azure-safe-clean-up"></a>
+
+**The problem:** unattached managed disks, unattached public IPs and orphaned disk snapshots keep billing after the workload is gone. Deleting a disk loses its data, and deleting the wrong snapshot can remove an image's restore point.
+
+**The solution:** a read-only scan writes a plan. It proposes releasing unattached public IPs and deleting orphaned snapshots older than 30 days whose source disk is gone. Unattached managed disks older than 7 days are reported, with the advice to snapshot first, then delete.
+
+**Safety guardrail:** apply checks the digest, then re-checks each live resource and skips anything that changed or is tagged `finops:keep`. Disks, idle load balancers and idle Azure ML compute are report-only.
+
+![Azure safe clean-up: unattached managed disks, unattached public IPs and orphaned disk snapshots go through a read-only scan, a plan with a digest, human approval, and a live re-check before apply](docs/diagrams/11-azure-safe-cleanup.gif)
+
+</details>
+
+<details open>
+<summary><strong>12. Google Cloud safe clean-up</strong> (static IPs and snapshots after approval, disks report only)</summary>
+
+<a id="gcp-safe-clean-up"></a>
+
+**The problem:** unused static external IPs, unattached persistent disks and orphaned disk snapshots keep billing quietly. Releasing or deleting the wrong one can break something that still needs it.
+
+**The solution:** a read-only scan through the Google Cloud APIs writes a plan. It proposes releasing unused static external IPs and deleting orphaned snapshots older than 30 days whose source disk is gone. Unattached persistent disks older than 7 days are reported, with the advice to snapshot first, then delete.
+
+**Safety guardrail:** apply checks the digest, then re-checks each live resource and skips anything that changed or is labelled `finops-keep`. Disks, idle load balancers and idle Vertex AI endpoints are report-only.
+
+![Google Cloud safe clean-up: unattached persistent disks, unused static external IPs and orphaned disk snapshots go through a read-only scan, a plan with a digest, human approval, and a live re-check before apply](docs/diagrams/12-gcp-safe-cleanup.gif)
+
+</details>
+
+<details open>
+<summary><strong>13. AI plan reviewer and idle AI/GPU endpoints</strong> (advisory and report only)</summary>
+
+<a id="ai-plan-reviewer-idle-aigpu-endpoints"></a>
+
+**The problem:** idle SageMaker, Azure ML and Vertex AI endpoints, and idle GPU machines, keep billing while nobody uses them. And a long plan is hard to review, so an approver can miss the risky items.
+
+**The solution:** the scan reports idle AI endpoints and GPU machines over the 14-day window, and treats missing metrics as unknown, not idle. Optional `finops explain` reads the plan, checks its digest, and writes a plain-English summary, risk flags and a priority-ranked action list. It works offline, or with any OpenAI-compatible endpoint or a local Ollama model.
+
+**Safety guardrail:** idle AI and GPU findings are report-only. The review is advisory only. It has no write access, never approves a plan and never applies a change. A named person still approves the exact digest, and apply still re-checks live resources.
+
+![AI plan reviewer and idle AI/GPU waste: idle SageMaker, Azure ML and Vertex AI endpoints go into the plan, optional read-only finops explain writes a plain-English risk summary, and a named person approves, with no AI write access](docs/diagrams/13-ai-plan-reviewer-gpu-waste.gif)
+
+</details>
+
 ## Try it without a cloud account
 
 ```bash
@@ -338,7 +422,7 @@ finops/providers/  base.py · aws.py · azure.py · gcp.py
 tests/             moto-backed AWS tests, plus Azure, GCP, explain and demo coverage
 terraform/         modules/finops (the AWS deployment) · examples/basic
 examples/demo.py   offline multi-cloud walkthrough
-docs/diagrams/     animated walkthroughs of the safety model and each AWS check
+docs/diagrams/     animated walkthroughs of the safety model, each AWS check and the v3 multi-cloud features
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to add a check or a provider without weakening the approval gate.
