@@ -16,7 +16,7 @@ data "archive_file" "package" {
   output_path = "${path.module}/.build/finops.zip"
 
   dynamic "source" {
-    for_each = fileset(local.source_dir, "*.py")
+    for_each = fileset(local.source_dir, "**/*.py")
     content {
       content  = file("${local.source_dir}/${source.value}")
       filename = "finops/${source.value}"
@@ -148,6 +148,8 @@ data "aws_iam_policy_document" "scan" {
       "s3:GetBucketLocation",
       "s3:GetLifecycleConfiguration",
       "s3:ListBucketMultipartUploads",
+      "sagemaker:ListEndpoints",
+      "sagemaker:DescribeEndpoint",
     ]
     resources = ["*"]
   }

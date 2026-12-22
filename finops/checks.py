@@ -266,6 +266,41 @@ def s3_stale_multipart_uploads(session, region: str, cfg: Config, prices: Prices
     return findings
 
 
+def idle_sagemaker_endpoints(session, region: str, cfg: Config, prices: Prices) -> list[Finding]:
+    """Report-only: SageMaker endpoints with zero Invocations over the idle window.
+
+    Missing metrics are treated as unknown, not idle, the same rule as RDS.
+    Deleting an endpoint is left to a person.
+    """
+    try:
+        sm = session.client("sagemaker", region_name=region)
+        cw = session.client("cloudwatch", region_name=region)
+        endpoints = list(_paginate(sm, "list_endpoints", "Endpoints"))
+    except (ClientError, NotImplementedError, AttributeError):
+        return []
+    cutoff = now() - timedelta(days=cfg.min_age)
+    findings = []
+    for ep in endpoints:
+        name = ep["EndpointName"]
+        try:
+            detail = sm.describe_endpoint(EndpointName=name)
+        except ClientError:
+            continue
+        created = detail.get("CreationTime") or ep.get("CreationTime")
+        if detail.get("EndpointStatus") != "InService" or (created and created > cutoff):
+            continue
+        values = _metric_sum(cw, "AWS/SageMaker", "Invocations",
+                             {"Name": "EndpointName", "Value": name}, cfg.idle_window_days)
+        if values and sum(values) == 0:
+            findings.append(Finding(
+                check="idle_sagemaker_endpoint", region=region, resource_id=name,
+                summary=(f"SageMaker endpoint with zero Invocations in {cfg.idle_window_days} days. "
+                         "Confirm with the owner before deleting it"),
+            ))
+    return findings
+
+
 ACTIONABLE_CHECKS = (gp2_volumes, orphaned_snapshots, unattached_eips)
-REPORT_CHECKS = (unattached_volumes, idle_load_balancers, idle_rds, ec2_rightsizing, s3_stale_multipart_uploads)
+REPORT_CHECKS = (unattached_volumes, idle_load_balancers, idle_rds, ec2_rightsizing,
+                 s3_stale_multipart_uploads, idle_sagemaker_endpoints)
 ALL_CHECKS = ACTIONABLE_CHECKS + REPORT_CHECKS
