@@ -8,6 +8,12 @@ Finding waste is easy. **Removing it safely is the hard part**: an automated cle
 
 ![Demo: scan, preview, the world changes, apply skips what changed](docs/demo.gif)
 
+## How it works
+
+Scan writes a plan and a digest. A named person approves that exact plan. Apply checks the digest, refuses anything tagged `finops:keep=true`, re-checks each resource against live AWS, and skips anything that changed since the scan.
+
+![Plan digest, human approval gate, explicit IAM Deny on finops:keep, and live re-check at apply](docs/diagrams/09-approval-gate-live-recheck.gif)
+
 ![Architecture walkthrough: scan writes a plan, a named person approves, apply re-checks then acts](docs/images/architecture-flow.gif)
 
 <sub>Static diagram: [docs/images/architecture.png](docs/images/architecture.png)</sub>
@@ -38,6 +44,90 @@ flowchart LR
 | S3 stale multipart uploads | Report only | Billed but invisible in the console. The fix is an `AbortIncompleteMultipartUpload` lifecycle rule. |
 
 Only the three safe, reversible-in-spirit actions can be applied. Everything that loses data or affects availability is reported for a human to decide.
+
+## Architecture Diagrams
+
+Each check has a short animated walkthrough. Open a section to play the GIF. The safety model is shown above.
+
+### Actionable checks
+
+These three can be applied after a named person approves the plan. Resources tagged `finops:keep` are left alone.
+
+<details>
+<summary><strong>01. Orphaned EBS snapshots</strong> (action: delete)</summary>
+
+A snapshot is proposed for deletion only when its source volume is gone, it is older than 30 days, and it is not backing an AMI, managed by AWS Backup or DLM, a copied snapshot, or tagged `finops:keep`.
+
+![Orphaned EBS snapshots cleanup: snapshots older than 30 days whose source volume is gone, leaving AMI-backed and finops:keep snapshots untouched](docs/diagrams/01-orphaned-ebs-snapshots.gif)
+
+</details>
+
+<details>
+<summary><strong>02. EBS gp2 to gp3</strong> (action: convert)</summary>
+
+In-use `gp2` volumes are converted to `gp3` with IOPS and throughput set to match `gp2`'s baseline. A plain `gp3` switch makes large volumes slower. Volumes tagged `finops:keep` are left as they are.
+
+![EBS gp2 to gp3 volume migration preserving baseline IOPS and throughput, leaving finops:keep volumes untouched](docs/diagrams/02-ebs-gp2-to-gp3.gif)
+
+</details>
+
+<details>
+<summary><strong>03. Unattached Elastic IPs</strong> (action: release)</summary>
+
+An Elastic IP that is not associated with anything is proposed for release. Addresses that are attached, or tagged `finops:keep`, stay in the account.
+
+![Unattached Elastic IPs release, leaving attached addresses and finops:keep addresses untouched](docs/diagrams/03-unattached-elastic-ips.gif)
+
+</details>
+
+### Report-only checks
+
+These findings go into the plan for a person to decide. The apply role cannot delete volumes, stop databases, or remove load balancers.
+
+<details>
+<summary><strong>04. Unattached EBS volumes</strong> (report only, older than 7 days)</summary>
+
+Volumes in the `available` state for more than 7 days are reported. Deleting a volume loses data, so the plan says to snapshot first, then delete.
+
+![Unattached EBS volumes report-only after 7 days: scan writes the plan and emails a human](docs/diagrams/04-unattached-ebs-volumes.gif)
+
+</details>
+
+<details>
+<summary><strong>05. Idle load balancers</strong> (report only, 14-day window)</summary>
+
+Application load balancers with zero `RequestCount`, and network load balancers with zero `NewFlowCount`, over 14 days. The load balancer must also be older than that window.
+
+![Idle ALB and NLB load balancers report-only over a 14-day window](docs/diagrams/05-idle-load-balancers.gif)
+
+</details>
+
+<details>
+<summary><strong>06. Idle RDS instances</strong> (report only, 14-day window)</summary>
+
+RDS instances with zero `DatabaseConnections` over 14 days. Missing metrics are treated as unknown, not idle. Stopping or deleting a database needs a person.
+
+![Idle RDS instances report-only over a 14-day window](docs/diagrams/06-idle-rds-databases.gif)
+
+</details>
+
+<details>
+<summary><strong>07. EC2 rightsizing</strong> (report only)</summary>
+
+Over-provisioned instances come from AWS Compute Optimizer, not a home-grown CPU rule. Resizing needs a stop and start in a maintenance window.
+
+![EC2 rightsizing recommendations from AWS Compute Optimizer, report only](docs/diagrams/07-ec2-rightsizing.gif)
+
+</details>
+
+<details>
+<summary><strong>08. S3 stale multipart uploads</strong> (report only, older than 7 days)</summary>
+
+Incomplete multipart uploads are billed but invisible in the console. The scan reports buckets that have uploads older than 7 days and no `AbortIncompleteMultipartUpload` lifecycle rule. Adding that rule is the fix.
+
+![S3 stale multipart uploads older than 7 days, and the AbortIncompleteMultipartUpload lifecycle rule](docs/diagrams/08-s3-multipart-uploads.gif)
+
+</details>
 
 ## Try it without an AWS account
 
@@ -132,6 +222,7 @@ finops/          checks.py (read-only checks) · scan.py · apply.py · model.py
 tests/           moto-backed tests: checks, apply safety, Lambda handlers, CLI
 terraform/       modules/finops (the deployment) · examples/basic
 examples/demo.py offline walkthrough
+docs/diagrams/   animated walkthroughs of the safety model and each check
 ```
 
 ## History
