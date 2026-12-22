@@ -5,11 +5,27 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aws-finops"
 version = "3.0.0"
-description = "Find AWS, Azure and Google Cloud waste and fix it only after a person approves the plan"
+description = "Find AWS, Azure and Google Cloud waste and fix it only after a person approves the plan. Optional AI plan reviewer."
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Abdihakim Said" }]
+keywords = [
+    "finops",
+    "aws",
+    "azure",
+    "gcp",
+    "multi-cloud",
+    "cost-optimisation",
+    "terraform",
+    "ai-reviewer",
+]
 dependencies = ["boto3>=1.34"]
+
+[project.urls]
+Homepage = "https://github.com/abdihakim-said/aws-finops-platform"
+Repository = "https://github.com/abdihakim-said/aws-finops-platform"
+Documentation = "https://github.com/abdihakim-said/aws-finops-platform/blob/main/docs/ARCHITECTURE.md"
 
 [project.optional-dependencies]
 azure = [
