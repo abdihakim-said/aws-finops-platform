@@ -2,6 +2,12 @@
 
 This tool finds waste, writes a plan, and changes nothing until a named person approves that plan. A new check or provider has to keep that rule.
 
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): v3 phases, models, providers, checks, and the optional AI reviewer.
+- [docs/v4/README.md](docs/v4/README.md): planning pack for the v4 real-time control plane. Nothing in that pack is built yet.
+- [SECURITY.md](SECURITY.md): IAM split, keep-tag deny, and how to report a security issue.
+
 ## Safety rules for a new check
 
 1. Scanning is read-only. A check must not modify, tag, stop or delete anything.

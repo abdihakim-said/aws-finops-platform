@@ -12,6 +12,8 @@
 - **`finops explain` is advisory.** A model or the offline heuristic can summarise a plan and flag risks. It cannot approve a plan, apply a change, or skip the digest check or the live re-check.
 - **Plans contain account and resource IDs.** They are stored in a private, versioned, encrypted bucket that denies non-TLS access, and expire after 180 days.
 
+The full v3 design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The v4 security notes are planning only: [docs/v4/SECURITY-DESIGN.md](docs/v4/SECURITY-DESIGN.md).
+
 ## Reporting
 
 Please open a GitHub issue, or contact me via my GitHub profile, for anything security-related.

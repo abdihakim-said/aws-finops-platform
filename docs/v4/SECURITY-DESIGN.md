@@ -1,6 +1,6 @@
 # SECURITY-DESIGN: v4 Security, Safety Boundaries and Threat Model
 
-Status: planning. Builds on the v3 security model in the repo's `SECURITY.md`.
+Status: planning. Builds on the v3 security model in [SECURITY.md](../../SECURITY.md).
 
 ## 1. Trust boundaries
 

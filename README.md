@@ -1,22 +1,46 @@
-# FinOps: find the waste, fix it only after approval
+# aws-finops-platform
 
-[![ci](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml)
+Find cloud waste. Fix it only after a named person approves the plan.
 
-Cloud bills can spiral fast. Idle disks, forgotten public IPs and unused AI endpoints keep charging every month. And plenty of companies stay stuck on-prem, or stall a hybrid migration, because they don't trust their cloud spend controls. They've heard the stories of runaway bills, so they hold back.
+[![CI](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/abdihakim-said/aws-finops-platform/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Multi-cloud: AWS / Azure / GCP](https://img.shields.io/badge/multi--cloud-AWS%20%2F%20Azure%20%2F%20GCP-informational.svg)](#multi-cloud-engine)
+[![Read-only by default](https://img.shields.io/badge/default-read--only-success.svg)](#how-it-works)
+[![Tests](https://img.shields.io/badge/tests-pytest-blue.svg)](#try-it-without-a-cloud-account)
 
-`aws-finops-platform` v3 is a safe, human-approved cost guardrail for AWS, Azure and Google Cloud. It finds common waste and turns it into a **plan**, like `terraform plan` for cost clean-up. It's read-only by default. Nothing changes until a named person approves that exact plan. At that point every action is re-checked against the live resource, so anything that changed since the scan is skipped. Teams can cut live waste, or move off on-prem, without bill shock.
+Cloud is expensive and hard to predict. Idle disks, forgotten public IPs and unused AI endpoints keep charging every month. Plenty of companies stay stuck on-prem, or stall a hybrid migration, because they don't trust their spend controls. They've heard the stories of runaway bills, so they hold back.
+
+`aws-finops-platform` v3 is a read-only-by-default, human-approved guardrail for AWS, Azure and Google Cloud. It finds common waste and turns it into a **plan**, like `terraform plan` for cost clean-up. Nothing changes until a named person approves that exact plan. The path is:
+
+**plan -> SHA-256 digest -> named approval -> live re-check -> opt-in apply**
+
+At apply time every action is re-checked against the live resource, so anything that changed since the scan is skipped. Teams can cut live waste, or move off on-prem, without handing a script the keys to delete things on its own.
 
 Finding waste is easy. **Removing it safely is the hard part**: an automated clean-up that deletes the wrong snapshot or slows down a production disk costs more than the bill it saved. This tool is built around that problem.
 
-[How it works](#how-it-works) · [Problems & Solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-a-cloud-account) · [Explain a plan](#explain-a-plan) · [Deploy with Terraform](#deploy-it-terraform) · [Multi-cloud engine](#multi-cloud-engine) · [Azure clean-up](#azure-safe-clean-up) · [Google Cloud clean-up](#gcp-safe-clean-up) · [AI reviewer](#ai-plan-reviewer-idle-aigpu-endpoints) · [All diagrams](#animated-diagrams)
+[How it works](#how-it-works) · [Docs hub](#documentation-and-roadmap-hub) · [Problems and solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-a-cloud-account) · [Explain a plan](#explain-a-plan) · [Scan and apply](#run-it-against-your-account-read-only) · [Terraform](#deploy-it-terraform) · [All diagrams](#animated-diagrams) · [Project structure](#project-structure)
 
 ![Demo: scan, preview, the world changes, apply skips what changed](docs/demo.gif)
+
+## Documentation and roadmap hub
+
+| Document | What it covers |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | v3 phases, models, provider layer, checks, and the optional AI reviewer |
+| [SECURITY.md](SECURITY.md) | Read-only scan role, apply IAM, keep-tag deny, and how to report an issue |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to add a check or a provider without weakening the approval gate |
+| [docs/v4/README.md](docs/v4/README.md) | v4 real-time planning pack. Planning only. Nothing in v4 is built yet |
+| [docs/v4/PRD.md](docs/v4/PRD.md) | Why v4 exists, who it is for, and what it will not build |
+| [docs/v4/ARCHITECTURE.md](docs/v4/ARCHITECTURE.md) | v4 layers, diagrams, latency budgets, and event contracts |
+| [docs/v4/SECURITY-DESIGN.md](docs/v4/SECURITY-DESIGN.md) | v4 trust boundaries, safety invariants, and threat model |
+| [docs/v4/TEST-PLAN.md](docs/v4/TEST-PLAN.md) | v4 test pyramid, race cases, replay harness, and Definition of Done |
 
 ## How it works
 
 **The problem:** a scheduled script that deletes or resizes on its own can remove a snapshot that now backs an AMI, or convert a production disk without matching its gp2 baseline. The account also changes between the scan and the moment someone acts.
 
-**The solution:** scan writes a plan and a SHA-256 digest. A named person approves that exact plan. Apply checks the digest, refuses anything tagged `finops:keep=true` in code and with an explicit IAM `Deny`, re-checks each resource against the live cloud, and skips anything that changed since the scan. Plans expire after 7 days. Optional `finops explain` can summarise a plan; it never approves or applies.
+**The solution:** scan writes a plan and a SHA-256 digest. A named person approves that exact plan. Apply checks the digest, refuses anything tagged `finops:keep=true` in code and with an explicit IAM `Deny`, re-checks each resource against the live cloud, and skips anything that changed since the scan. Plans expire after 7 days. Optional `finops explain` can summarise a plan. It never approves or applies.
 
 ![Plan digest, human approval gate, explicit IAM Deny on finops:keep, and live re-check at apply](docs/diagrams/09-approval-gate-live-recheck.gif)
 
@@ -76,7 +100,7 @@ Only the three safe, reversible-in-spirit AWS actions can be applied. Everything
 
 Azure and Google Cloud savings are omitted unless a list price can be stated honestly. Snapshot deletes stay actionable only after the live re-check.
 
-## Problems, Solutions and Architecture
+## Problems, solutions and architecture
 
 ### Animated diagrams
 
@@ -305,15 +329,22 @@ The same pattern, applied to Azure, Google Cloud and the optional plan review.
 
 ## Try it without a cloud account
 
+A 30-second offline demo, no cloud credentials and no API keys:
+
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
+finops demo --cloud all
+```
+
+The same walkthrough also runs as:
+
+```bash
 python examples/demo.py              # AWS (moto) + Azure and GCP in-memory accounts
-finops demo --cloud all              # same walkthrough from the CLI
 pytest -q                            # 72 tests
 ```
 
-The demo scans each cloud, previews the plan, changes the world under the plan's feet, shows apply skipping what changed, then runs `finops explain --offline`. No cloud credentials and no API keys.
+The demo scans each cloud, previews the plan, changes the world under the plan's feet, shows apply skipping what changed, then runs `finops explain --offline`.
 
 Output of the AWS half, abridged:
 
@@ -353,6 +384,7 @@ The review verifies the plan digest, then writes a plain-English summary, risk f
 ```bash
 pip install .
 finops --profile readonly scan --region eu-west-2 --region us-east-1     # writes plan.json, changes nothing
+finops explain plan.json --offline                                       # optional advisory review
 finops --profile ops apply plan.json --approved-by "Jane Doe" --preview  # re-check only
 finops --profile ops apply plan.json --approved-by "Jane Doe"            # asks you to type the plan digest
 ```
@@ -413,19 +445,43 @@ aws lambda invoke --function-name finops-apply --cli-binary-format raw-in-base64
 - Compute Optimizer must be opted in for rightsizing findings; otherwise the plan notes that the check was skipped.
 - Idle checks use a fixed window (14 days by default). Month-end batch systems may look idle mid-month, which is one reason those findings are report-only.
 - Live Azure and Google Cloud scans need the optional extras and the usual cloud credentials. The test suite and `finops demo` do not.
+- v4 real-time agents, the web control plane, and on-prem Kubernetes cost views are specified in [docs/v4/](docs/v4/README.md). They are not implemented in this release.
 
-## Layout
+## Project structure
 
 ```
-finops/            checks.py · scan.py · apply.py · model.py · prices.py · handlers.py · cli.py · ai.py · demo.py
-finops/providers/  base.py · aws.py · azure.py · gcp.py
-tests/             moto-backed AWS tests, plus Azure, GCP, explain and demo coverage
-terraform/         modules/finops (the AWS deployment) · examples/basic
-examples/demo.py   offline multi-cloud walkthrough
-docs/diagrams/     animated walkthroughs of the safety model, each AWS check and the v3 multi-cloud features
+aws-finops-platform/
+├── finops/                 scan, plan, approve, apply, explain, demo
+│   ├── checks.py           AWS read-only checks
+│   ├── scan.py             AWS plan writer
+│   ├── apply.py            digest check, live re-check, opt-in apply
+│   ├── ai.py               optional advisory plan reviewer
+│   ├── cli.py              finops scan | apply | explain | demo
+│   ├── demo.py             offline multi-cloud walkthrough
+│   └── providers/          aws.py · azure.py · gcp.py · base.py
+├── terraform/              AWS Lambda deployment
+│   ├── modules/finops/     scan role, apply role, bucket, SNS, schedule
+│   └── examples/basic/     sample module call
+├── tests/                  moto AWS tests, plus Azure, GCP, explain, demo
+├── examples/
+│   └── demo.py             python examples/demo.py
+├── docs/
+│   ├── ARCHITECTURE.md     v3 design
+│   ├── demo.gif            offline demo recording
+│   ├── diagrams/           01 to 13 dark-glow walkthrough GIFs
+│   ├── images/             static architecture.png
+│   └── v4/                 real-time planning specs (not built yet)
+│       ├── README.md
+│       ├── PRD.md
+│       ├── ARCHITECTURE.md
+│       ├── SECURITY-DESIGN.md
+│       └── TEST-PLAN.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+└── README.md
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) to add a check or a provider without weakening the approval gate.
+See [CONTRIBUTING.md](CONTRIBUTING.md) to add a check or a provider without weakening the approval gate. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design behind the checks.
 
 ## History
 
