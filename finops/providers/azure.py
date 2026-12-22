@@ -60,10 +60,14 @@ def _snapshot_backs_image(snapshot_id: str, images: list[dict]) -> bool:
     return False
 
 
+def _public_ip_in_use(ip: dict) -> bool:
+    return bool(ip.get("ip_configuration") or ip.get("nat_gateway"))
+
+
 def unattached_public_ips(client: AzureClient, region: str, cfg: Config, prices: Prices) -> list[Finding]:
     findings = []
     for ip in client.list_public_ips(region):
-        if ip.get("ip_configuration") or is_kept_azure(ip):
+        if _public_ip_in_use(ip) or is_kept_azure(ip):
             continue
         findings.append(Finding(
             check="unattached_public_ip", region=region, resource_id=ip["id"], cloud="azure",
@@ -73,27 +77,40 @@ def unattached_public_ips(client: AzureClient, region: str, cfg: Config, prices:
     return findings
 
 
+def _azure_disk_source(snap: dict) -> str | None:
+    """Return the source disk id, or None when the snapshot is a copy, import, or unknown origin."""
+    source = snap.get("source_disk_id") or snap.get("source_resource_id")
+    if snap.get("source_uri") and not source:
+        return None
+    if not source:
+        return None
+    lowered = str(source).lower()
+    if "/snapshots/" in lowered:
+        return None
+    if "/" in str(source) and "/disks/" not in lowered:
+        return None
+    return source
+
+
 def orphaned_snapshots(client: AzureClient, region: str, cfg: Config, prices: Prices) -> list[Finding]:
     cutoff = now() - timedelta(days=cfg.snapshot_min_age_days)
     images = client.list_images(region)
     findings = []
     for snap in client.list_snapshots(region):
         created = _parse_time(snap.get("time_created") or snap.get("created_at"))
-        source = snap.get("source_disk_id") or snap.get("source_resource_id")
+        source = _azure_disk_source(snap)
         if (snap.get("provisioning_state", "Succeeded") not in ("Succeeded", "succeeded")
                 or is_kept_azure(snap)
                 or (created and created > cutoff)
+                or source is None
                 or _snapshot_backs_image(snap["id"], images)):
             continue
-        if source:
-            exists = client.disk_exists(region, source)
-            if exists is None:
-                continue  # could not confirm the source disk is gone
-            if exists:
-                continue
+        exists = client.disk_exists(region, source)
+        if exists is None or exists:
+            continue  # could not confirm the source disk is gone, or it still exists
         findings.append(Finding(
             check="orphaned_snapshot", region=region, resource_id=snap["id"], cloud="azure",
-            summary=(f"Source disk {source or 'unknown'} no longer exists; snapshot does not back an image; "
+            summary=(f"Source disk {source} no longer exists; snapshot does not back an image; "
                      "saving omitted because incremental billed size is not exposed"),
             action=Action("delete_snapshot", region, snap["id"], cloud="azure"),
             detail={"disk_size_gb": snap.get("disk_size_gb")},
@@ -125,7 +142,7 @@ def idle_load_balancers(client: AzureClient, region: str, cfg: Config, prices: P
         if is_kept_azure(lb) or (created and created > cutoff):
             continue
         values = client.metric_sum(lb["id"], "ByteCount", cfg.idle_window_days)
-        if values is None:
+        if not values:
             continue  # missing metrics are unknown, not idle
         if sum(values) == 0:
             findings.append(Finding(
@@ -141,7 +158,7 @@ def idle_ml_compute(client: AzureClient, region: str, cfg: Config, prices: Price
         if is_kept_azure(node):
             continue
         values = client.metric_sum(node["id"], node.get("idle_metric") or "GpuUtilization", cfg.idle_window_days)
-        if values is None:
+        if not values:
             continue
         if max(values) == 0:
             kind = node.get("kind") or "gpu"
@@ -162,7 +179,7 @@ def _check_public_ip(client: AzureClient, action: Action) -> str | None:
     ip = client.get_public_ip(action.region, action.resource_id)
     if ip is None:
         return "public IP not found"
-    if ip.get("ip_configuration"):
+    if _public_ip_in_use(ip):
         return "public IP is now associated"
     if is_kept_azure(ip):
         return "public IP is tagged finops:keep"
@@ -177,13 +194,14 @@ def _check_snapshot(client: AzureClient, action: Action) -> str | None:
         return "snapshot is tagged finops:keep"
     if _snapshot_backs_image(action.resource_id, client.list_images(action.region)):
         return "snapshot now backs an image"
-    source = snap.get("source_disk_id") or snap.get("source_resource_id")
-    if source:
-        exists = client.disk_exists(action.region, source)
-        if exists is None:
-            return "could not confirm the source disk is gone"
-        if exists:
-            return f"source disk {source} exists again"
+    source = _azure_disk_source(snap)
+    if source is None:
+        return "snapshot is a copy, import, or has no confirmed source disk"
+    exists = client.disk_exists(action.region, source)
+    if exists is None:
+        return "could not confirm the source disk is gone"
+    if exists:
+        return f"source disk {source} exists again"
     return None
 
 
@@ -252,6 +270,7 @@ class MemoryAzureClient:
         self.gpu_vms: dict[str, dict] = {}
         self.metrics: dict[tuple[str, str], list[float] | None] = {}
         self.disk_lookup_error: set[str] = set()
+        self.image_lookup_error = False
 
     def list_public_ips(self, region: str) -> list[dict]:
         return [ip for ip in self.public_ips.values() if ip.get("region", region) == region]
@@ -280,6 +299,8 @@ class MemoryAzureClient:
         return resource_id in self.disks
 
     def list_images(self, region: str) -> list[dict]:
+        if self.image_lookup_error:
+            raise RuntimeError("could not list images")
         return [i for i in self.images.values() if i.get("region", region) == region]
 
     def list_load_balancers(self, region: str) -> list[dict]:
@@ -333,6 +354,7 @@ class LiveAzureClient:
                 "id": ip.id, "name": ip.name, "region": region,
                 "ip_address": getattr(ip, "ip_address", None),
                 "ip_configuration": getattr(getattr(ip, "ip_configuration", None), "id", None),
+                "nat_gateway": getattr(getattr(ip, "nat_gateway", None), "id", None),
                 "tags": dict(ip.tags or {}),
             })
         return out
@@ -357,12 +379,14 @@ class LiveAzureClient:
                 continue
             created = getattr(snap, "time_created", None)
             source = None
+            source_uri = None
             creation = getattr(snap, "creation_data", None)
             if creation is not None:
                 source = getattr(creation, "source_resource_id", None)
+                source_uri = getattr(creation, "source_uri", None)
             out.append({
                 "id": snap.id, "name": snap.name, "region": region,
-                "time_created": created, "source_disk_id": source,
+                "time_created": created, "source_disk_id": source, "source_uri": source_uri,
                 "disk_size_gb": getattr(snap, "disk_size_gb", None),
                 "provisioning_state": getattr(snap, "provisioning_state", "Succeeded"),
                 "tags": dict(snap.tags or {}),
@@ -407,10 +431,7 @@ class LiveAzureClient:
 
     def list_images(self, region: str) -> list[dict]:
         out = []
-        try:
-            images = self._compute.images.list()
-        except Exception:
-            return out
+        images = self._compute.images.list()
         for image in images:
             snaps = []
             storage = getattr(image, "storage_profile", None)
@@ -453,7 +474,23 @@ class LiveAzureClient:
         return values
 
     def list_ml_computes(self, region: str) -> list[dict]:
-        return []  # Azure ML listing needs azure-ai-ml; report-only path still works with a mock client
+        try:
+            from azure.identity import DefaultAzureCredential
+            from azure.mgmt.machinelearningservices import AzureMachineLearningWorkspaces
+        except ImportError:
+            return []
+        client = AzureMachineLearningWorkspaces(DefaultAzureCredential(), self.subscription_id)
+        out = []
+        for workspace in client.workspaces.list_by_subscription():
+            if not self._region_of(getattr(workspace, "location", None), region):
+                continue
+            group = workspace.id.split("/")[4]
+            for compute in client.machine_learning_compute.list_by_workspace(group, workspace.name):
+                out.append({
+                    "id": compute.id, "name": compute.name, "region": region, "kind": "azure-ml",
+                    "tags": {}, "idle_metric": "CpuUtilizationPercentage",
+                })
+        return out
 
     def list_gpu_vms(self, region: str) -> list[dict]:
         out = []

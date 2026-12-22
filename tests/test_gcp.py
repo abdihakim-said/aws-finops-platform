@@ -104,3 +104,31 @@ def test_gcp_plan_round_trip():
     plan = GcpProvider(client=_client()).scan([REGION], NOW)
     again = Plan.from_json(plan.to_json())
     assert again.digest() == plan.digest() and again.cloud == "gcp"
+
+
+def test_internal_static_ip_is_not_released():
+    c = _client()
+    c.addresses["ip-internal"] = {"id": "ip-internal", "name": "ip-internal", "region": REGION,
+                                  "address": "10.0.0.8", "status": "RESERVED", "users": [],
+                                  "address_type": "INTERNAL", "labels": {}}
+    assert {f.resource_id for f in unused_static_ips(c, REGION, NOW, None)} == {"ip-free"}
+
+
+def test_snapshot_with_disk_in_another_region_is_not_orphaned():
+    c = _client()
+    c.disks["disk-other"] = {"id": "disk-other", "name": "disk-other", "region": "us-central1",
+                             "users": ["instances/b"], "size_gb": 40, "creation_timestamp": OLD, "labels": {}}
+    c.snapshots["snap-other"] = {"id": "snap-other", "name": "snap-other", "region": REGION,
+                                 "creation_timestamp": OLD, "source_disk": "disk-other",
+                                 "disk_size_gb": 40, "status": "READY", "labels": {}}
+    assert "snap-other" not in {f.resource_id for f in orphaned_snapshots(c, REGION, NOW, None)}
+
+
+def test_empty_gcp_metrics_are_unknown():
+    c = _client()
+    c.metrics[("fr-quiet", "loadbalancing.googleapis.com/https/request_count")] = []
+    c.metrics[("ep-idle", "aiplatform.googleapis.com/prediction/online/request_count")] = []
+    c.gpu_instances["gpu-1"] = {"id": "gpu-1", "region": REGION, "kind": "gpu", "labels": {}}
+    c.metrics[("gpu-1", "compute.googleapis.com/instance/gpu/utilization")] = []
+    assert idle_load_balancers(c, REGION, NOW, None) == []
+    assert idle_ai_compute(c, REGION, NOW, None) == []

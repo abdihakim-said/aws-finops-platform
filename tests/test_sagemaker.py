@@ -33,7 +33,10 @@ class StubCloudWatch:
         self.metrics = metrics
 
     def get_metric_statistics(self, **kwargs):
-        name = kwargs["Dimensions"][0]["Value"]
+        dims = {d["Name"]: d["Value"] for d in kwargs["Dimensions"]}
+        if "VariantName" not in dims:
+            return {"Datapoints": []}
+        name = dims["EndpointName"]
         values = self.metrics.get(name)
         if values is None:
             return {"Datapoints": []}
@@ -51,10 +54,14 @@ class StubSession:
 
 def test_idle_sagemaker_requires_zero_invocations_and_treats_missing_as_unknown():
     sm = StubSageMaker({
-        "idle-ep": {"EndpointStatus": "InService", "CreationTime": OLD},
-        "busy-ep": {"EndpointStatus": "InService", "CreationTime": OLD},
-        "unknown-ep": {"EndpointStatus": "InService", "CreationTime": OLD},
-        "creating-ep": {"EndpointStatus": "Creating", "CreationTime": OLD},
+        "idle-ep": {"EndpointStatus": "InService", "CreationTime": OLD,
+                    "ProductionVariants": [{"VariantName": "AllTraffic"}]},
+        "busy-ep": {"EndpointStatus": "InService", "CreationTime": OLD,
+                    "ProductionVariants": [{"VariantName": "AllTraffic"}]},
+        "unknown-ep": {"EndpointStatus": "InService", "CreationTime": OLD,
+                       "ProductionVariants": [{"VariantName": "AllTraffic"}]},
+        "creating-ep": {"EndpointStatus": "Creating", "CreationTime": OLD,
+                        "ProductionVariants": [{"VariantName": "AllTraffic"}]},
     })
     cw = StubCloudWatch({"idle-ep": [0, 0], "busy-ep": [4], "unknown-ep": None})
     found = idle_sagemaker_endpoints(StubSession(sm, cw), REGION, NOW, Prices())

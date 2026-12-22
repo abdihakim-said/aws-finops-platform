@@ -59,11 +59,17 @@ def _snapshot_backs_image(snapshot_id: str, images: list[dict]) -> bool:
     return False
 
 
+def _is_external_address(addr: dict) -> bool:
+    addr_type = (addr.get("address_type") or addr.get("addressType") or "EXTERNAL").upper()
+    return addr_type == "EXTERNAL"
+
+
 def unused_static_ips(client: GcpClient, region: str, cfg: Config, prices: Prices) -> list[Finding]:
     findings = []
     for addr in client.list_addresses(region):
         status = (addr.get("status") or "").upper()
-        if status == "IN_USE" or addr.get("users") or is_kept_gcp(addr):
+        if (not _is_external_address(addr) or status == "IN_USE" or addr.get("users")
+                or is_kept_gcp(addr)):
             continue
         findings.append(Finding(
             check="unused_static_ip", region=region, resource_id=addr["id"], cloud="gcp",
@@ -87,12 +93,11 @@ def orphaned_snapshots(client: GcpClient, region: str, cfg: Config, prices: Pric
                 or _snapshot_backs_image(snap["id"], images)
                 or _snapshot_backs_image(snap.get("name", ""), images)):
             continue
-        if source:
-            exists = client.disk_exists(region, source)
-            if exists is None:
-                continue
-            if exists:
-                continue
+        if not source:
+            continue  # unknown origin is not treated as an orphan
+        exists = client.disk_exists(region, source)
+        if exists is None or exists:
+            continue
         findings.append(Finding(
             check="orphaned_snapshot", region=region, resource_id=snap["id"], cloud="gcp",
             summary=(f"Source disk {source or 'unknown'} no longer exists; snapshot does not back an image; "
@@ -128,8 +133,8 @@ def idle_load_balancers(client: GcpClient, region: str, cfg: Config, prices: Pri
             continue
         values = client.metric_sum(lb["id"], "loadbalancing.googleapis.com/https/request_count",
                                    cfg.idle_window_days)
-        if values is None:
-            continue
+        if not values:
+            continue  # missing metrics are unknown, not idle
         if sum(values) == 0:
             findings.append(Finding(
                 check="idle_load_balancer", region=region, resource_id=lb["id"], cloud="gcp",
@@ -145,7 +150,7 @@ def idle_ai_compute(client: GcpClient, region: str, cfg: Config, prices: Prices)
             continue
         metric = node.get("idle_metric") or "aiplatform.googleapis.com/prediction/online/request_count"
         values = client.metric_sum(node["id"], metric, cfg.idle_window_days)
-        if values is None:
+        if not values:
             continue
         idle = (max(values) == 0) if node.get("kind") == "gpu" else (sum(values) == 0)
         if idle:
@@ -167,6 +172,8 @@ def _check_address(client: GcpClient, action: Action) -> str | None:
     addr = client.get_address(action.region, action.resource_id)
     if addr is None:
         return "address not found"
+    if not _is_external_address(addr):
+        return "address is not an external static IP"
     if (addr.get("status") or "").upper() == "IN_USE" or addr.get("users"):
         return "address is now in use"
     if is_kept_gcp(addr):
@@ -184,12 +191,13 @@ def _check_snapshot(client: GcpClient, action: Action) -> str | None:
     if _snapshot_backs_image(action.resource_id, images) or _snapshot_backs_image(snap.get("name", ""), images):
         return "snapshot now backs an image"
     source = snap.get("source_disk") or snap.get("sourceDisk")
-    if source:
-        exists = client.disk_exists(action.region, source)
-        if exists is None:
-            return "could not confirm the source disk is gone"
-        if exists:
-            return f"source disk {source} exists again"
+    if not source:
+        return "could not confirm the source disk is gone"
+    exists = client.disk_exists(action.region, source)
+    if exists is None:
+        return "could not confirm the source disk is gone"
+    if exists:
+        return f"source disk {source} exists again"
     return None
 
 
@@ -339,6 +347,7 @@ class LiveGcpClient:
             out.append({
                 "id": addr.name, "name": addr.name, "region": region,
                 "address": addr.address, "status": addr.status,
+                "address_type": getattr(addr, "address_type", None) or "EXTERNAL",
                 "users": list(addr.users), "labels": dict(getattr(addr, "labels", {}) or {}),
             })
         return out
@@ -351,15 +360,32 @@ class LiveGcpClient:
         return {
             "id": addr.name, "name": addr.name, "region": region, "address": addr.address,
             "status": addr.status, "users": list(addr.users),
+            "address_type": getattr(addr, "address_type", None) or "EXTERNAL",
             "labels": dict(getattr(addr, "labels", {}) or {}),
         }
 
     def delete_address(self, region: str, resource_id: str) -> None:
         self._addresses.delete(project=self.project_id, region=region, address=resource_id).result()
 
+    def _source_disk_region(self, source_disk: str | None) -> str | None:
+        if not source_disk:
+            return None
+        parts = source_disk.split("/")
+        if "zones" in parts:
+            zone = parts[parts.index("zones") + 1]
+            return zone.rsplit("-", 1)[0]
+        if "regions" in parts:
+            return parts[parts.index("regions") + 1]
+        return None
+
     def list_snapshots(self, region: str) -> list[dict]:
         out = []
         for snap in self._snapshots.list(project=self.project_id):
+            source_region = self._source_disk_region(snap.source_disk)
+            if source_region and source_region != region:
+                continue
+            if not source_region:
+                continue  # unknown origin is not scanned as a regional orphan
             out.append({
                 "id": snap.name, "name": snap.name, "region": region,
                 "creation_timestamp": snap.creation_timestamp, "source_disk": snap.source_disk,
@@ -385,41 +411,52 @@ class LiveGcpClient:
     def list_disks(self, region: str) -> list[dict]:
         out = []
         request = self._compute.AggregatedListDisksRequest(project=self.project_id)
-        for zone, scoped in self._disks.aggregated_list(request=request):
+        for scope, scoped in self._disks.aggregated_list(request=request):
             for disk in scoped.disks:
-                disk_region = zone.replace("zones/", "")[:-2] if zone.startswith("zones/") else region
-                if region and not disk_region.startswith(region) and region not in zone:
+                disk_region = self._scope_region(scope)
+                if region and disk_region and disk_region != region:
+                    continue
+                if region and not disk_region:
                     continue
                 out.append({
-                    "id": disk.name, "name": disk.name, "region": region,
+                    "id": disk.name, "name": disk.name, "region": disk_region or region,
                     "users": list(disk.users), "size_gb": disk.size_gb,
                     "creation_timestamp": disk.creation_timestamp, "labels": dict(disk.labels or {}),
                 })
         return out
 
+    def _scope_region(self, scope: str) -> str | None:
+        if scope.startswith("zones/"):
+            return scope.split("/", 1)[1].rsplit("-", 1)[0]
+        if scope.startswith("regions/"):
+            return scope.split("/", 1)[1]
+        return None
+
     def disk_exists(self, region: str, resource_id: str) -> bool | None:
         name = resource_id.rsplit("/", 1)[-1]
         try:
-            for disk in self.list_disks(region):
-                if disk["id"] == name or disk["name"] == name:
-                    return True
+            request = self._compute.AggregatedListDisksRequest(project=self.project_id)
+            for _scope, scoped in self._disks.aggregated_list(request=request):
+                for disk in scoped.disks:
+                    if disk.name == name:
+                        return True
             return False
         except Exception:
             return None
 
     def list_images(self, region: str) -> list[dict]:
         out = []
-        try:
-            for image in self._images.list(project=self.project_id):
-                out.append({"id": image.name, "source_snapshot": image.source_snapshot, "region": region})
-        except Exception:
-            return out
+        for image in self._images.list(project=self.project_id):
+            out.append({"id": image.name, "source_snapshot": image.source_snapshot, "region": region})
         return out
 
     def list_load_balancers(self, region: str) -> list[dict]:
         out = []
         try:
             for rule in self._forwarding.list(project=self.project_id, region=region):
+                target = getattr(rule, "target", "") or ""
+                if "targetHttpProxies" not in target and "targetHttpsProxies" not in target:
+                    continue
                 out.append({
                     "id": rule.name, "name": rule.name, "region": region,
                     "creation_timestamp": rule.creation_timestamp,
@@ -438,9 +475,17 @@ class LiveGcpClient:
                 "end_time": {"seconds": int(end.timestamp())},
                 "start_time": {"seconds": int(start.timestamp())},
             })
+            rid = resource_id.rsplit("/", 1)[-1]
             results = client.list_time_series(request={
                 "name": f"projects/{self.project_id}",
-                "filter": f'metric.type="{metric}"',
+                "filter": (
+                    f'metric.type="{metric}" AND ('
+                    f'resource.labels.instance_id="{rid}" OR '
+                    f'resource.labels.endpoint_id="{rid}" OR '
+                    f'resource.labels.forwarding_rule_name="{rid}" OR '
+                    f'metric.labels.instance_name="{rid}" OR '
+                    f'resource.labels.resource_id="{rid}")'
+                ),
                 "interval": interval,
                 "view": self._monitoring.ListTimeSeriesRequest.TimeSeriesView.FULL,
             })
@@ -471,13 +516,16 @@ class LiveGcpClient:
         out = []
         try:
             request = self._compute.AggregatedListInstancesRequest(project=self.project_id)
-            for _zone, scoped in self._instances.aggregated_list(request=request):
+            for zone, scoped in self._instances.aggregated_list(request=request):
+                zone_region = self._scope_region(zone)
+                if region and zone_region and zone_region != region:
+                    continue
                 for inst in scoped.instances:
                     gpus = list(getattr(inst, "guest_accelerators", []) or [])
                     if not gpus:
                         continue
                     out.append({
-                        "id": inst.name, "name": inst.name, "region": region, "kind": "gpu",
+                        "id": inst.name, "name": inst.name, "region": zone_region or region, "kind": "gpu",
                         "labels": dict(inst.labels or {}),
                         "idle_metric": "compute.googleapis.com/instance/gpu/utilization",
                     })

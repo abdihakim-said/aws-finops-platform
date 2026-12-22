@@ -226,7 +226,7 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 python examples/demo.py              # AWS (moto) + Azure and GCP in-memory accounts
 finops demo --cloud all              # same walkthrough from the CLI
-pytest -q                            # 56 tests
+pytest -q                            # 63 tests
 ```
 
 The demo scans each cloud, previews the plan, changes the world under the plan's feet, shows apply skipping what changed, then runs `finops explain --offline`. No cloud credentials and no API keys.

@@ -17,6 +17,7 @@ azure = [
     "azure-mgmt-compute>=30",
     "azure-mgmt-network>=25",
     "azure-mgmt-monitor>=6",
+    "azure-mgmt-machinelearningservices>=1.0",
 ]
 gcp = [
     "google-cloud-compute>=1.14",
@@ -28,6 +29,7 @@ all = [
     "azure-mgmt-compute>=30",
     "azure-mgmt-network>=25",
     "azure-mgmt-monitor>=6",
+    "azure-mgmt-machinelearningservices>=1.0",
     "google-cloud-compute>=1.14",
     "google-cloud-monitoring>=2.16",
     "google-cloud-aiplatform>=1.38",

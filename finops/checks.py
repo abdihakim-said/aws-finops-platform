@@ -150,11 +150,12 @@ def unattached_volumes(session, region: str, cfg: Config, prices: Prices) -> lis
     return findings
 
 
-def _metric_sum(cw, namespace: str, metric: str, dimension: dict, days: int, stat: str = "Sum"):
+def _metric_sum(cw, namespace: str, metric: str, dimension: dict, days: int, stat: str = "Sum",
+                dimensions: list[dict] | None = None):
     # Round up to the hour so the current partial day is included.
     end = (now() + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
     points = cw.get_metric_statistics(
-        Namespace=namespace, MetricName=metric, Dimensions=[dimension],
+        Namespace=namespace, MetricName=metric, Dimensions=dimensions or [dimension],
         StartTime=end - timedelta(days=days), EndTime=end, Period=86400, Statistics=[stat],
     )["Datapoints"]
     return [p[stat] for p in points]
@@ -289,9 +290,27 @@ def idle_sagemaker_endpoints(session, region: str, cfg: Config, prices: Prices) 
         created = detail.get("CreationTime") or ep.get("CreationTime")
         if detail.get("EndpointStatus") != "InService" or (created and created > cutoff):
             continue
-        values = _metric_sum(cw, "AWS/SageMaker", "Invocations",
-                             {"Name": "EndpointName", "Value": name}, cfg.idle_window_days)
-        if values and sum(values) == 0:
+        variants = detail.get("ProductionVariants") or []
+        if not variants:
+            continue
+        values = []
+        unknown = False
+        for variant in variants:
+            variant_name = variant.get("VariantName")
+            if not variant_name:
+                unknown = True
+                break
+            # Invocations is published with EndpointName and VariantName together.
+            points = _metric_sum(
+                cw, "AWS/SageMaker", "Invocations", {}, cfg.idle_window_days,
+                dimensions=[{"Name": "EndpointName", "Value": name},
+                            {"Name": "VariantName", "Value": variant_name}],
+            )
+            if not points:
+                unknown = True
+                break
+            values.extend(points)
+        if not unknown and values and sum(values) == 0:
             findings.append(Finding(
                 check="idle_sagemaker_endpoint", region=region, resource_id=name,
                 summary=(f"SageMaker endpoint with zero Invocations in {cfg.idle_window_days} days. "

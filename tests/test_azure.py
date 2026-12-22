@@ -106,3 +106,40 @@ def test_azure_plan_round_trip():
     plan = AzureProvider(client=_client()).scan([REGION], NOW)
     again = Plan.from_json(plan.to_json())
     assert again.digest() == plan.digest() and again.cloud == "azure"
+
+
+def test_nat_gateway_public_ip_is_not_unattached():
+    c = _client()
+    c.public_ips["pip-nat"] = {"id": "pip-nat", "region": REGION, "ip_address": "203.0.113.12",
+                               "ip_configuration": None, "nat_gateway": "/nat/1", "tags": {}}
+    assert "pip-nat" not in {f.resource_id for f in unattached_public_ips(c, REGION, NOW, None)}
+
+
+def test_copied_and_imported_snapshots_are_not_orphans():
+    c = _client()
+    c.snapshots["snap-copy"] = {"id": "snap-copy", "region": REGION, "time_created": OLD,
+                                "source_disk_id": "/subscriptions/x/snapshots/snap-orphan",
+                                "disk_size_gb": 64, "provisioning_state": "Succeeded", "tags": {}}
+    c.snapshots["snap-import"] = {"id": "snap-import", "region": REGION, "time_created": OLD,
+                                  "source_uri": "https://example.blob.core.windows.net/vhds/disk.vhd",
+                                  "disk_size_gb": 64, "provisioning_state": "Succeeded", "tags": {}}
+    assert {f.resource_id for f in orphaned_snapshots(c, REGION, NOW, None)} == {"snap-orphan"}
+
+
+def test_empty_metrics_are_unknown_and_do_not_abort_gpu_checks():
+    c = _client()
+    c.metrics[("lb-quiet", "ByteCount")] = []
+    c.gpu_vms["vm-empty"] = {"id": "vm-empty", "region": REGION, "kind": "gpu-vm", "tags": {}}
+    c.metrics[("vm-empty", "GpuUtilization")] = []
+    assert idle_load_balancers(c, REGION, NOW, None) == []
+    assert {f.resource_id for f in idle_ml_compute(c, REGION, NOW, None)} == {"vm-gpu"}
+
+
+def test_azure_apply_skips_when_image_lookup_fails():
+    c = _client()
+    plan = AzureProvider(client=c).scan([REGION], NOW)
+    c.image_lookup_error = True
+    report = apply_azure_plan(c, plan, "Jane Doe")
+    snap = next(o for o in report.outcomes if "snap-orphan" in o.action_id)
+    assert snap.status == "skipped" and "could not re-check" in snap.reason
+    assert "snap-orphan" in c.snapshots
