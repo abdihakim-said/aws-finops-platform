@@ -149,7 +149,7 @@ def idle_ai_compute(client: GcpClient, region: str, cfg: Config, prices: Prices)
         if is_kept_gcp(node):
             continue
         metric = node.get("idle_metric") or "aiplatform.googleapis.com/prediction/online/request_count"
-        values = client.metric_sum(node["id"], metric, cfg.idle_window_days)
+        values = client.metric_sum(node.get("metric_id") or node["id"], metric, cfg.idle_window_days)
         if not values:
             continue
         idle = (max(values) == 0) if node.get("kind") == "gpu" else (sum(values) == 0)
@@ -526,6 +526,7 @@ class LiveGcpClient:
                         continue
                     out.append({
                         "id": inst.name, "name": inst.name, "region": zone_region or region, "kind": "gpu",
+                        "metric_id": str(inst.id),  # gce_instance metrics key on the numeric instance id
                         "labels": dict(inst.labels or {}),
                         "idle_metric": "compute.googleapis.com/instance/gpu/utilization",
                     })

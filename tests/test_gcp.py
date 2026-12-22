@@ -124,6 +124,25 @@ def test_snapshot_with_disk_in_another_region_is_not_orphaned():
     assert "snap-other" not in {f.resource_id for f in orphaned_snapshots(c, REGION, NOW, None)}
 
 
+def test_gpu_idle_check_queries_numeric_instance_id():
+    c = _client()
+    c.gpu_instances["gpu-idle"] = {"id": "gpu-idle", "name": "gpu-idle", "region": REGION, "kind": "gpu",
+                                   "metric_id": "5106847938295940291", "labels": {}}
+    queried = []
+    original = c.metric_sum
+
+    def capture(resource_id, metric, days):
+        queried.append(resource_id)
+        if resource_id == "5106847938295940291":
+            return [0.0]
+        return original(resource_id, metric, days)
+
+    c.metric_sum = capture
+    found = idle_ai_compute(c, REGION, NOW, None)
+    assert "5106847938295940291" in queried
+    assert "gpu-idle" in {f.resource_id for f in found}
+
+
 def test_empty_gcp_metrics_are_unknown():
     c = _client()
     c.metrics[("fr-quiet", "loadbalancing.googleapis.com/https/request_count")] = []

@@ -135,6 +135,16 @@ def test_empty_metrics_are_unknown_and_do_not_abort_gpu_checks():
     assert {f.resource_id for f in idle_ml_compute(c, REGION, NOW, None)} == {"vm-gpu"}
 
 
+def test_ml_listing_failure_does_not_hide_gpu_findings():
+    c = _client()
+
+    def boom(_region):
+        raise RuntimeError("ml api down")
+
+    c.list_ml_computes = boom
+    assert {f.resource_id for f in idle_ml_compute(c, REGION, NOW, None)} == {"vm-gpu"}
+
+
 def test_azure_apply_skips_when_image_lookup_fails():
     c = _client()
     plan = AzureProvider(client=c).scan([REGION], NOW)

@@ -154,7 +154,13 @@ def idle_load_balancers(client: AzureClient, region: str, cfg: Config, prices: P
 
 def idle_ml_compute(client: AzureClient, region: str, cfg: Config, prices: Prices) -> list[Finding]:
     findings = []
-    for node in list(client.list_ml_computes(region)) + list(client.list_gpu_vms(region)):
+    nodes = []
+    try:
+        nodes.extend(client.list_ml_computes(region))
+    except Exception:
+        pass  # GPU VMs can still be reported if Azure ML listing fails
+    nodes.extend(client.list_gpu_vms(region))
+    for node in nodes:
         if is_kept_azure(node):
             continue
         values = client.metric_sum(node["id"], node.get("idle_metric") or "GpuUtilization", cfg.idle_window_days)
@@ -479,18 +485,21 @@ class LiveAzureClient:
             from azure.mgmt.machinelearningservices import AzureMachineLearningWorkspaces
         except ImportError:
             return []
-        client = AzureMachineLearningWorkspaces(DefaultAzureCredential(), self.subscription_id)
-        out = []
-        for workspace in client.workspaces.list_by_subscription():
-            if not self._region_of(getattr(workspace, "location", None), region):
-                continue
-            group = workspace.id.split("/")[4]
-            for compute in client.machine_learning_compute.list_by_workspace(group, workspace.name):
-                out.append({
-                    "id": compute.id, "name": compute.name, "region": region, "kind": "azure-ml",
-                    "tags": {}, "idle_metric": "CpuUtilizationPercentage",
-                })
-        return out
+        try:
+            client = AzureMachineLearningWorkspaces(DefaultAzureCredential(), self.subscription_id)
+            out = []
+            for workspace in client.workspaces.list_by_subscription():
+                if not self._region_of(getattr(workspace, "location", None), region):
+                    continue
+                group = workspace.id.split("/")[4]
+                for compute in client.machine_learning_compute.list_by_workspace(group, workspace.name):
+                    out.append({
+                        "id": compute.id, "name": compute.name, "region": region, "kind": "azure-ml",
+                        "tags": {}, "idle_metric": "CpuUtilizationPercentage",
+                    })
+            return out
+        except Exception:
+            return []
 
     def list_gpu_vms(self, region: str) -> list[dict]:
         out = []
