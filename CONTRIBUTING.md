@@ -1,6 +1,6 @@
 # Contributing
 
-This tool finds waste, writes a plan, and changes nothing until a named person approves that plan. A new check or provider has to keep that rule.
+This tool finds waste, writes a plan, and changes nothing until a named person approves that plan. A new check or provider has to keep that rule. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Safety rules for a new check
 

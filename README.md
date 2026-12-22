@@ -6,7 +6,7 @@ An open-source tool that finds common waste on AWS, Azure and Google Cloud and t
 
 Finding waste is easy. **Removing it safely is the hard part**: an automated clean-up that deletes the wrong snapshot or slows down a production disk costs more than the bill it saved. This tool is built around that problem.
 
-[How it works](#how-it-works) · [Problems & Solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-a-cloud-account) · [Explain a plan](#explain-a-plan) · [Deploy with Terraform](#deploy-it-terraform)
+[How it works](#how-it-works) · [Architecture](docs/ARCHITECTURE.md) · [Problems & Solutions](#problems-solutions-and-architecture) · [Try it offline](#try-it-without-a-cloud-account) · [Explain a plan](#explain-a-plan) · [Deploy with Terraform](#deploy-it-terraform)
 
 ![Demo: scan, preview, the world changes, apply skips what changed](docs/demo.gif)
 
@@ -17,6 +17,12 @@ Finding waste is easy. **Removing it safely is the hard part**: an automated cle
 **The solution:** scan writes a plan and a SHA-256 digest. A named person approves that exact plan. Apply checks the digest, refuses anything tagged `finops:keep=true` in code and with an explicit IAM `Deny`, re-checks each resource against the live cloud, and skips anything that changed since the scan. Plans expire after 7 days. Optional `finops explain` can summarise a plan; it never approves or applies.
 
 ![Plan digest, human approval gate, explicit IAM Deny on finops:keep, and live re-check at apply](docs/diagrams/09-approval-gate-live-recheck.gif)
+
+![v3 safety model across AWS, Azure and Google Cloud: scan, digest, named approval, live re-check](docs/diagrams/10-v3-safety-model.gif)
+
+![Provider layer: one plan model for AWS, Azure and Google Cloud](docs/diagrams/11-multicloud-provider-layer.gif)
+
+Full design for phases, models, providers and checks: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 <sub>Static diagram: [docs/images/architecture.png](docs/images/architecture.png)</sub>
 
@@ -217,6 +223,170 @@ These findings go into the plan for a person to decide. The apply role cannot de
 
 **Safety guardrail:** this finding is report-only. The apply role cannot delete endpoints.
 
+![Idle SageMaker endpoints report-only over a 14-day window, missing metrics treated as unknown](docs/diagrams/21-idle-sagemaker-endpoints.gif)
+
+</details>
+
+### Azure actionable fixes (applied only after approval)
+
+Azure uses the same digest, named approval and live re-check. Keep marker: `finops:keep=true`.
+
+<details open>
+<summary><strong>12. Unattached Azure public IPs</strong> (action: release)</summary>
+
+<a id="azure-unattached-public-ips"></a>
+
+**The problem:** a public IP that is not associated with anything still bills. Releasing an address that sits on a NIC or a NAT gateway breaks traffic.
+
+**The solution:** the scan proposes release only when the address has no IP configuration and no NAT gateway. Apply re-checks the live address.
+
+**Safety guardrail:** addresses tagged `finops:keep` stay. A failed lookup skips the action.
+
+![Azure unattached public IPs: NAT and keep-tagged addresses stay](docs/diagrams/12-azure-unattached-public-ips.gif)
+
+</details>
+
+<details open>
+<summary><strong>13. Azure orphaned disk snapshots</strong> (action: delete)</summary>
+
+<a id="azure-orphaned-snapshots"></a>
+
+**The problem:** snapshots whose source disk is gone keep billing. Deleting a copy, an import, or an image source destroys a restore point.
+
+**The solution:** the scan proposes deletion only when the snapshot is older than 30 days, the source disk is gone, and the snapshot is not a copy, an import, or an image source. Apply re-checks those conditions. If image listing fails, the action is skipped.
+
+**Safety guardrail:** copies, imports, image sources, and `finops:keep` snapshots stay.
+
+![Azure orphaned snapshots: copies, imports, and image sources stay](docs/diagrams/13-azure-orphaned-snapshots.gif)
+
+</details>
+
+### Azure report-only checks (human decides)
+
+<details>
+<summary><strong>14. Unattached Azure managed disks</strong> (report only, older than 7 days)</summary>
+
+<a id="azure-unattached-disks"></a>
+
+**The problem:** an unattached managed disk keeps billing. Deleting it loses the data.
+
+**The solution:** the scan reports unattached disks older than 7 days. The plan says to snapshot first, then delete.
+
+**Safety guardrail:** this finding is report-only.
+
+![Azure unattached managed disks, report only](docs/diagrams/14-azure-unattached-disks.gif)
+
+</details>
+
+<details>
+<summary><strong>15. Idle Azure load balancers</strong> (report only, 14-day window)</summary>
+
+<a id="azure-idle-load-balancers"></a>
+
+**The problem:** an idle load balancer still bills. Removing one can break a quiet path.
+
+**The solution:** the scan reports load balancers with no traffic over 14 days. Missing metrics are treated as unknown, not idle.
+
+**Safety guardrail:** this finding is report-only.
+
+![Azure idle load balancers, report only](docs/diagrams/15-azure-idle-load-balancers.gif)
+
+</details>
+
+<details>
+<summary><strong>16. Idle Azure ML compute and GPU VMs</strong> (report only, 14-day window)</summary>
+
+<a id="azure-idle-ml-gpu"></a>
+
+**The problem:** idle ML compute and GPU VMs bill while they sit unused. Stopping them breaks whoever still trains or serves a model.
+
+**The solution:** the scan reports zero utilisation over 14 days. Missing metrics are unknown. If Azure ML listing fails, GPU VM findings are still reported.
+
+**Safety guardrail:** this finding is report-only.
+
+![Azure idle ML compute and GPU VMs, report only](docs/diagrams/16-azure-idle-ml-gpu.gif)
+
+</details>
+
+### Google Cloud actionable fixes (applied only after approval)
+
+Google Cloud uses the same digest, named approval and live re-check. Keep marker: `finops-keep=true`.
+
+<details open>
+<summary><strong>17. Unused GCP static external IPs</strong> (action: release)</summary>
+
+<a id="gcp-unused-static-ips"></a>
+
+**The problem:** an unused static external IP bills. Releasing an internal reservation, or an address that is in use, breaks networking.
+
+**The solution:** the scan proposes release only for unused `EXTERNAL` addresses. Apply re-checks the live address.
+
+**Safety guardrail:** internal addresses and `finops-keep` labels stay.
+
+![GCP unused static external IPs: internal addresses stay](docs/diagrams/17-gcp-unused-static-ips.gif)
+
+</details>
+
+<details open>
+<summary><strong>18. GCP orphaned disk snapshots</strong> (action: delete)</summary>
+
+<a id="gcp-orphaned-snapshots"></a>
+
+**The problem:** snapshots whose source disk is gone keep billing. A disk in another region must not be treated as gone.
+
+**The solution:** the scan looks up the source disk across the project. Deletion is proposed only when the disk is gone, the snapshot is older than 30 days, and it does not back an image.
+
+**Safety guardrail:** image sources and `finops-keep` snapshots stay. A failed image listing skips the delete.
+
+![GCP orphaned snapshots: project-wide disk lookup](docs/diagrams/18-gcp-orphaned-snapshots.gif)
+
+</details>
+
+### Google Cloud report-only checks (human decides)
+
+<details>
+<summary><strong>19. Unattached GCP persistent disks</strong> (report only, older than 7 days)</summary>
+
+<a id="gcp-unattached-disks"></a>
+
+**The problem:** an unattached persistent disk keeps billing. Deleting it loses the data.
+
+**The solution:** the scan reports unattached disks older than 7 days, including regional disks in their own region.
+
+**Safety guardrail:** this finding is report-only.
+
+![GCP unattached persistent disks, report only](docs/diagrams/19-gcp-unattached-disks.gif)
+
+</details>
+
+<details>
+<summary><strong>20. Idle GCP Cloud Load Balancers</strong> (report only, 14-day window)</summary>
+
+<a id="gcp-idle-load-balancers"></a>
+
+**The problem:** an idle HTTP or HTTPS load balancer still bills.
+
+**The solution:** the scan reports HTTP/HTTPS forwarding rules with no traffic over 14 days. Empty metric series are unknown, not idle.
+
+**Safety guardrail:** this finding is report-only.
+
+![GCP idle Cloud Load Balancers, report only](docs/diagrams/20-gcp-idle-load-balancers.gif)
+
+</details>
+
+<details>
+<summary><strong>22. Idle Vertex AI endpoints and GPU instances</strong> (report only, 14-day window)</summary>
+
+<a id="gcp-idle-ai-gpu"></a>
+
+**The problem:** idle Vertex AI endpoints and GPU instances bill while unused.
+
+**The solution:** the scan reports no requests or GPU utilisation over 14 days. Metrics are queried by resource id. Missing metrics are unknown.
+
+**Safety guardrail:** this finding is report-only.
+
+![GCP idle Vertex AI and GPU instances, report only](docs/diagrams/22-gcp-idle-ai-gpu.gif)
+
 </details>
 
 ## Try it without a cloud account
@@ -263,6 +433,8 @@ finops explain plan.json --provider ollama                 # local Ollama at htt
 ```
 
 The review verifies the plan digest, then writes a plain-English summary, risk flags (month-end batch databases, shared load balancers, large disk changes, large snapshot deletes) and a priority-ranked action list. **The review is advisory only.** It never approves a plan, never applies a change, and never replaces the named human approval or the live re-check.
+
+![AI plan reviewer: digest check first, advisory only, never on the apply path](docs/diagrams/23-ai-plan-reviewer.gif)
 
 ## Run it against your account (read-only)
 
@@ -338,7 +510,8 @@ finops/providers/  base.py · aws.py · azure.py · gcp.py
 tests/             moto-backed AWS tests, plus Azure, GCP, explain and demo coverage
 terraform/         modules/finops (the AWS deployment) · examples/basic
 examples/demo.py   offline multi-cloud walkthrough
-docs/diagrams/     animated walkthroughs of the safety model and each AWS check
+docs/ARCHITECTURE.md  phases, models, providers, checks and safety gates
+docs/diagrams/     animated walkthroughs of the safety model and each check
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to add a check or a provider without weakening the approval gate.
